@@ -1,11 +1,12 @@
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 WORKDIR /code
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
-ENV UV_SYSTEM_PYTHON=1 \
-    UV_COMPILE_BYTECODE=1
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_COMPILE_BYTECODE=1 \
+    PATH=/opt/venv/bin:$PATH
 
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev

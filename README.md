@@ -31,8 +31,9 @@ docker-compose exec app python -m app.seed
 # Или без Docker:
 uv sync
 cp .env.example .env   # заполнить переменные
-uvicorn app.main:app --reload
-python -m app.seed
+uv run alembic upgrade head
+uv run uvicorn app.main:app --reload
+uv run python -m app.seed
 ```
 
 Документация API доступна по адресу: http://localhost:8000/docs
@@ -194,3 +195,7 @@ app/
     ├── security.py      # JWT (python-jose) + bcrypt
     └── user.py          # Вспомогательная логика работы с пользователями
 ```
+
+## Миграции базы данных
+
+Новая база: `uv run alembic upgrade head` перед запуском приложения. Docker Compose применяет миграции после readiness PostgreSQL. Для существующей базы, созданной через `create_all`, сначала сделайте резервную копию и сравните таблицы, типы, индексы и ограничения с ревизией `0001_initial`. Только при полном совпадении выполните `uv run alembic stamp 0001_initial`, затем `uv run alembic upgrade head`. Не выполняйте stamp на непроверенной базе. Для следующих изменений используйте `uv run alembic revision --autogenerate -m "description"`, просматривайте ревизию вручную. Старые JWT требуют повторного входа после изменения формата токенов.
