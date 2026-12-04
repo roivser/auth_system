@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError
@@ -26,20 +28,20 @@ async def get_current_user(
         payload = decode_token(token)
         if payload.get("type") != "access":
             raise credentials_exception
-        user_id: str = payload.get("sub")
-        jti: str = payload.get("jti")
-        if user_id is None or jti is None:
+        user_id = int(payload["sub"])
+        jti, sid = payload["jti"], payload["sid"]
+        if not sid or int(payload["sexp"]) <= datetime.now(timezone.utc).timestamp():
             raise credentials_exception
-    except JWTError:
+    except (JWTError, ValueError, KeyError, TypeError):
         raise credentials_exception
 
     blacklisted = await db.scalar(
-        select(TokenBlacklist).where(TokenBlacklist.jti == jti)
+        select(TokenBlacklist.id).where(TokenBlacklist.jti.in_([jti, sid])).limit(1)
     )
     if blacklisted:
         raise credentials_exception
 
-    user = await db.scalar(select(User).where(User.id == int(user_id)))
+    user = await db.scalar(select(User).where(User.id == user_id))
     if user is None or not user.is_active:
         raise credentials_exception
     return user

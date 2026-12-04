@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError
@@ -9,7 +11,6 @@ from app.utils.auth import get_current_user
 from app.models.token_blacklist import TokenBlacklist
 from app.models.user import User
 from app.schemas.auth import (
-    AccessTokenResponse,
     LoginRequest,
     RefreshRequest,
     TokenResponse,
@@ -18,7 +19,7 @@ from app.utils.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
-    token_expires_at,
+    new_session,
     verify_password,
 )
 
@@ -39,9 +40,10 @@ async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account is deactivated",
         )
+    sid, sexp = new_session()
     return TokenResponse(
-        access_token=create_access_token(user.id),
-        refresh_token=create_refresh_token(user.id),
+        access_token=create_access_token(user.id, sid, sexp),
+        refresh_token=create_refresh_token(user.id, sid, sexp),
     )
 
 
@@ -51,20 +53,18 @@ async def logout(
         db: AsyncSession = Depends(get_db),
         current_user: User = Depends(get_current_user),
 ):
-    token = credentials.credentials
-    payload = decode_token(token)
-    jti = payload["jti"]
-    expires = token_expires_at(token)
-
-    existing = await db.scalar(
-        select(TokenBlacklist).where(TokenBlacklist.jti == jti)
-    )
+    payload = decode_token(credentials.credentials)
+    sid = payload["sid"]
+    expires = datetime.fromtimestamp(payload["sexp"], tz=timezone.utc).replace(tzinfo=None)
+    # Serialize logout and refresh for this user on PostgreSQL.
+    await db.execute(select(User.id).where(User.id == current_user.id).with_for_update())
+    existing = await db.scalar(select(TokenBlacklist).where(TokenBlacklist.jti == sid))
     if not existing:
-        db.add(TokenBlacklist(jti=jti, expires_at=expires))
+        db.add(TokenBlacklist(jti=sid, expires_at=expires))
         await db.commit()
 
 
-@router.post("/refresh", response_model=AccessTokenResponse)
+@router.post("/refresh", response_model=TokenResponse)
 async def refresh_token(data: RefreshRequest, db: AsyncSession = Depends(get_db)):
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -75,18 +75,31 @@ async def refresh_token(data: RefreshRequest, db: AsyncSession = Depends(get_db)
         if payload.get("type") != "refresh":
             raise credentials_exception
         user_id = int(payload["sub"])
-        jti = payload["jti"]
-    except (JWTError, ValueError):
+        jti, sid, sexp = payload["jti"], payload["sid"], int(payload["sexp"])
+        expires = datetime.fromtimestamp(sexp, tz=timezone.utc)
+        if expires <= datetime.now(timezone.utc):
+            raise credentials_exception
+    except (JWTError, ValueError, KeyError, TypeError, OverflowError, OSError):
         raise credentials_exception
 
-    blacklisted = await db.scalar(
-        select(TokenBlacklist).where(TokenBlacklist.jti == jti)
-    )
-    if blacklisted:
-        raise credentials_exception
-
-    user = await db.scalar(select(User).where(User.id == user_id))
+    user = await db.scalar(select(User).where(User.id == user_id).with_for_update())
     if not user or not user.is_active:
         raise credentials_exception
 
-    return AccessTokenResponse(access_token=create_access_token(user.id))
+    revoked = set((await db.scalars(
+        select(TokenBlacklist.jti).where(TokenBlacklist.jti.in_([jti, sid]))
+    )).all())
+    if sid in revoked:
+        raise credentials_exception
+    if jti in revoked:
+        # Reuse of an already rotated token invalidates its entire session.
+        db.add(TokenBlacklist(jti=sid, expires_at=expires.replace(tzinfo=None)))
+        await db.commit()
+        raise credentials_exception
+
+    db.add(TokenBlacklist(jti=jti, expires_at=expires.replace(tzinfo=None)))
+    await db.commit()
+    return TokenResponse(
+        access_token=create_access_token(user_id, sid, sexp),
+        refresh_token=create_refresh_token(user_id, sid, sexp),
+    )
